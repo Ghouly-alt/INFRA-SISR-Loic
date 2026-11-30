@@ -1,0 +1,4 @@
+/etc/prometheus/
+/etc/default/prometheus
+/etc/grafana/
+/var/lib/grafana/grafana.db
