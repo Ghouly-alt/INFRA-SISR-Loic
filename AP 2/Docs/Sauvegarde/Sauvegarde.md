@@ -4,7 +4,7 @@ Je présente ici la mise en place de la sauvegarde de mon infrastructure, avec m
 
 > **Prérequis :** TrueNAS (VM 803, 10.2.121.14) est installé, relié à l'annuaire et partage déjà les dossiers des services (voir la documentation [TrueNAS](../../../Structure%20du%20r%C3%A9seau/Docs/TrueNAS/TrueNAS.md)).
 >
-> **Date de réalisation :** 27/11/2026 (étapes 1 à 3), 29/11/2026 (étape 4), 30/11/2026 (étape 5)
+> **Date de réalisation :** 27/11/2026 (étapes 1 à 3), 29/11/2026 (étape 4), 30/11/2026 (étape 5), 03/12/2026 (vérifications et corrections)
 > **État :** étapes 1 à 5 terminées et testées.
 
 ---
@@ -17,6 +17,7 @@ Je présente ici la mise en place de la sauvegarde de mon infrastructure, avec m
 4. [Étape 3 : réplication vers le pool Sauvegardes](#4-étape-3--réplication-vers-le-pool-sauvegardes)
 5. [Étape 4 : corbeille AD et sauvegarde de l'état du système](#5-étape-4--corbeille-ad-et-sauvegarde-de-létat-du-système)
 6. [Étape 5 : sauvegarde des configurations Linux](#6-étape-5--sauvegarde-des-configurations-linux)
+7. [Vérifications du 03/12/2026](#7-vérifications-du-03122026)
 
 ---
 
@@ -373,20 +374,20 @@ Add-WBSystemState -Policy $policy
 $cred = Get-Credential 'GSBLOLO\svc-sauvegarde'
 $target = New-WBBackupTarget -NetworkPath '\\10.2.121.14\sauvegarde-ad' -Credential $cred
 Add-WBBackupTarget -Policy $policy -Target $target
-Set-WBVssBackupOptions -Policy $policy -VssFullBackup
 Set-WBSchedule -Policy $policy -Schedule 21:00
 Set-WBPolicy -Policy $policy
 ```
 
 `Get-WBPolicy` affiche ensuite `SystemState : True`, la cible `\\10.2.121.14\sauvegarde-ad` et l'horaire 21:00.
 
-**Pourquoi `-VssFullBackup` :** ma première stratégie, créée sans cette ligne, utilisait l'option par défaut `VssCopyBackup`. Une sauvegarde « copie » n'est pas enregistrée comme sauvegarde par l'Active Directory, et le DC finit par signaler dans ses journaux (événement **2089**) qu'il n'a jamais été sauvegardé. Pour un contrôleur de domaine, il faut une sauvegarde **complète**. Je vérifie le réglage avec :
+**Sauvegarde copie ou complète :** la stratégie utilise l'option par défaut `VssCopyBackup` (sauvegarde « copie »). J'avais prévu de la passer en `VssFullBackup`, en pensant qu'une sauvegarde copie n'était pas enregistrée par l'Active Directory (événement **2089**). La vérification du 03/12 montre le contraire : `repadmin /showbackup` affiche bien la sauvegarde du 29/11, faite en mode copie. Je garde donc `VssCopyBackup` (détails au [§ 7.3](#73-sauvegarde-de-ad-dc)).
 
 ```powershell
 Get-WBVssBackupOptions -Policy (Get-WBPolicy)
+repadmin /showbackup
 ```
 
-Résultat attendu : `VssFullBackup`.
+> Une stratégie relue avec `Get-WBPolicy -Editable` ne contient pas le mot de passe de `svc-sauvegarde` : `Set-WBPolicy` la refuse. Pour changer une option, il faut recréer toute la stratégie avec les commandes ci-dessus.
 
 ### 5.5 Première sauvegarde
 
@@ -449,8 +450,8 @@ J'ai donc choisi une conservation de **1 jour** au lieu des 7 jours prévus : je
 | Sauvegarde Windows Server installée | `Success : True` | ✅ |
 | Stratégie enregistrée | `SystemState : True`, cible `sauvegarde-ad`, 21:00 | ✅ |
 | Sauvegarde de l'état du système | `JobState : Completed`, `HResult : 0` | ✅ 29/11/2026, 21:00 à 23:05 |
-| Sauvegarde complète (VSS) | `VssFullBackup` | ⏳ à vérifier |
-| Snapshot de `Sauvegardes/AD` | Un snapshot `auto-..._01-00` chaque nuit | ⏳ à vérifier le 01/12/2026 |
+| Sauvegarde enregistrée par l'AD | Date récente dans `repadmin /showbackup` | ✅ 29/11/2026 23:05:15, en `VssCopyBackup` (§ 7.3) |
+| Snapshot de `Sauvegardes/AD` | Un snapshot `auto-..._01-00` chaque nuit | ⏳ jamais lancé, labo éteint à 1 h du 01 au 03/12 (§ 7.3) ; à vérifier le 04/12/2026 |
 
 ### 5.8 Dépannage : interface de TrueNAS inaccessible
 
@@ -555,10 +556,11 @@ Par rapport au cahier des charges :
 ### 6.4 Le script
 
 Le script [`sauvegarde_config.sh`](scripts/sauvegarde_config.sh) :
-1. crée l'archive `config_AAAA-MM-JJ_HH-MM.tar.gz` dans un dossier au nom de la machine (`hostname -s`) ;
-2. vérifie qu'elle est lisible (`tar -tzf`) ;
-3. supprime les archives de plus de 14 jours ;
-4. écrit la date de la réussite dans `/var/lib/prometheus/node-exporter/sauvegarde.prom`, lu par le collecteur textfile de node_exporter (même mécanisme que `clamav_metrics.sh` dans l'AP 1).
+1. vérifie que le partage de TrueNAS est bien monté (`findmnt -t cifs`), sinon il s'arrête en erreur (ajouté le 03/12, § 7.4) ;
+2. crée l'archive `config_AAAA-MM-JJ_HH-MM.tar.gz` dans un dossier au nom de la machine (`hostname -s`) ;
+3. vérifie qu'elle est lisible (`tar -tzf`) ;
+4. supprime les archives de plus de 14 jours ;
+5. écrit la date de la réussite dans `/var/lib/prometheus/node-exporter/sauvegarde.prom`, lu par le collecteur textfile de node_exporter (même mécanisme que `clamav_metrics.sh` dans l'AP 1).
 
 Avec `set -euo pipefail`, le script s'arrête à la première erreur : la date de réussite n'est alors pas mise à jour, et l'alerte de l'étape 6 se déclenchera.
 
@@ -572,7 +574,7 @@ tar -czf "$ARCHIVE" --files-from="$LISTE" || [ $? -eq 1 ]
 
 Le service [`sauvegarde-config.service`](systemd/sauvegarde-config.service) lance le script, et le timer [`sauvegarde-config.timer`](systemd/sauvegarde-config.timer) le déclenche chaque nuit à **2 h**. `Persistent=true` rattrape le lancement si la VM était éteinte à 2 h.
 
-`RequiresMountsFor=/mnt/sauvegarde-linux` fait monter le partage avant le lancement du script.
+Si le script échoue, par exemple parce que TrueNAS n'est pas encore démarré, `Restart=on-failure` et `RestartSec=15min` le relancent toutes les 15 minutes jusqu'à la réussite. La première version du service utilisait `RequiresMountsFor=/mnt/sauvegarde-linux`, qui empêchait ce nouvel essai (§ 7.4).
 
 ```bash
 systemctl daemon-reload
@@ -607,7 +609,8 @@ systemctl list-timers sauvegarde-config.timer --no-pager
 | Archive sur TrueNAS | Archive lisible, droits `-rw-------` | ✅ 279 Ko | ✅ 5,6 Ko |
 | Métrique exposée par node_exporter | `sauvegarde_derniere_reussite_timestamp_seconds` | ✅ | ✅ |
 | Timer activé | Prochain lancement à 2 h | ✅ | ✅ |
-| Lancement automatique de 2 h | Nouvelle archive chaque nuit | ⏳ à vérifier le 01/12/2026 | ⏳ à vérifier le 01/12/2026 |
+| Rattrapage au démarrage (`Persistent=true`) | Nouvelle archive | ❌ avant correction, ✅ après (§ 7.4) | ✅ 03/12/2026 11:24 |
+| Lancement automatique de 2 h | Nouvelle archive chaque nuit | ⏳ labo éteint du 01 au 03/12, à vérifier le 04/12 | ⏳ à vérifier le 04/12 |
 
 ### 6.7 Dépannage : erreurs sur Client-Linux-Debian
 
@@ -630,4 +633,257 @@ Sur Client-Linux-Debian, j'avais créé les unités systemd sans faire le montag
 **Leçons :**
 - `journalctl -u sauvegarde-config.service` donne la vraie cause d'un échec, que `systemctl status` ne montre pas toujours ;
 - les droits de l'archive montrent où elle a été écrite : `-rw-------` sur le partage (`file_mode=0600`), `-rw-r--r--` sur le disque local ;
-- `RequiresMountsFor` ne protège que si le montage est déclaré dans `/etc/fstab` : il faut toujours tester le montage (§ 6.2) avant le script.
+- il faut toujours tester le montage (§ 6.2) avant le script. Depuis le 03/12, le script vérifie lui-même que le partage est monté (`findmnt -t cifs`) et refuse d'écrire sur le disque local (§ 7.4).
+
+---
+
+## 7. Vérifications du 03/12/2026
+
+Le 03/12, j'ai repris les tests restés en attente (⏳) aux étapes 2 à 5. Entre-temps, **tout le labo était resté éteint**, du 30/11 vers 23 h jusqu'au 03/12 vers 9 h. Cet arrêt exceptionnel a servi de test grandeur nature : que deviennent les tâches planifiées quand les serveurs sont éteints, puis redémarrent tous en même temps ?
+
+### 7.1 Snapshots et réplication des partages des services
+
+Dans le shell de TrueNAS (**System > Shell**) :
+
+```bash
+zfs list -t snapshot -d 1 -o name,creation,used Stockage/Services
+zfs list -t snapshot -r -o name,creation Sauvegardes
+```
+
+![Snapshots de Stockage/Services](images/39-zfs-snapshots-stockage.png)
+
+![Snapshots répliqués dans le pool Sauvegardes](images/40-zfs-snapshots-sauvegardes.png)
+
+- Les snapshots quotidiens de 20 h existent pour les 27, 28, 29 et 30/11. **Ceux du 01 et du 02/12 manquent** : TrueNAS était éteint à 20 h, et il **ne rattrape pas** une tâche planifiée manquée.
+- `Sauvegardes/Services` et ses 8 datasets ont reçu exactement les mêmes snapshots que la source : la réplication automatique a tourné chaque soir où TrueNAS était allumé.
+- Aucun snapshot horaire n'a été pris : l'option « snapshots vides » est désactivée et aucun fichier n'a été modifié pendant les plages de la tâche. Ce test reste à faire en modifiant un fichier avant une heure pleine.
+
+### 7.2 Corbeille AD : erreur FSMO après le démarrage du labo
+
+En reprenant l'étape 4, j'ai relancé la commande d'activation de la corbeille. Elle a échoué :
+
+```
+Enable-ADOptionalFeature : L'appartenance du rôle FSMO n'a pas pu être vérifiée car la partition
+du répertoire n'a pas été répliquée correctement avec au moins un partenaire de réplication
+```
+
+![Erreur FSMO](images/41-erreur-corbeille-fsmo.png)
+
+**Diagnostic.** Les noms affichés par `repadmin` sont les noms Windows des DC, générés à l'installation : `WIN-7R1K589M5M9` est AD-DC et `WIN-2JIO9MBLD23` est DC-SECONDAIRE.
+
+1. `repadmin /syncall /AdeP` réussit sur toutes les partitions, mais l'erreur persiste. L'option `P` (*push*) **envoie** les données de AD-DC vers DC-SECONDAIRE : elle ne teste que la réplication **sortante**.
+
+   ![Réplication sortante](images/42-syncall-push-erreur-fsmo.png)
+
+2. `netdom query fsmo` confirme que AD-DC porte les 5 rôles FSMO. `repadmin /showrepl` montre la réplication **entrante** : la partition **Schema** a échoué à **09:08:17** avec l'erreur **1908** (« Impossible de trouver un contrôleur de domaine pour ce domaine »). Sa dernière réussite date du 30/11 à 22:50.
+
+   ![Rôles FSMO et réplication entrante](images/43-fsmo-showrepl.png)
+
+**Cause.** Au démarrage du labo, AD-DC a démarré avant que DC-SECONDAIRE soit joignable. Sa première réplication entrante a échoué. Tant qu'un DC n'a pas réussi cette réplication avec au moins un partenaire depuis son démarrage, il refuse les opérations qui dépendent de ses rôles FSMO. L'activation de la corbeille dépend du rôle de maître d'attribution des noms de domaine.
+
+**Correction.** Je force la réplication **entrante** (même commande, sans le `P`) :
+
+```powershell
+repadmin /syncall /Ade
+```
+
+![Réplication entrante](images/44-syncall-entrant.png)
+
+La commande d'activation répond alors `La valeur spécifiée existe déjà` (erreur 8323) : la corbeille était **déjà activée depuis le 29/11**. Je le confirme sur les deux DC et dans le Centre d'administration AD (`dsac.exe`) :
+
+```powershell
+Get-ADOptionalFeature -Filter 'Name -like "Recycle*"' | Select-Object Name, EnabledScopes | Format-List
+Get-ADOptionalFeature -Filter 'Name -like "Recycle*"' -Server WIN-2JIO9MBLD23 | Select-Object Name, EnabledScopes | Format-List
+```
+
+![La corbeille est déjà activée](images/45-corbeille-valeur-existe.png)
+
+![EnabledScopes sur les deux DC](images/46-corbeille-enabledscopes.png)
+
+![Conteneur Deleted Objects](images/47-dsac-deleted-objects.png)
+
+`EnabledScopes` contient `CN=Partitions` et les `NTDS Settings` des deux DC. Dans `dsac`, le conteneur **Deleted Objects** est présent et **Activer la Corbeille...** est grisé.
+
+**Leçon :** après un démarrage du labo, je vérifie `repadmin /showrepl` avant toute opération d'administration sur l'annuaire. Ce point compte aussi pour le scénario **S4** (panne de AD-DC).
+
+### 7.3 Sauvegarde de AD-DC
+
+**La stratégie est bien en place** (`Get-WBPolicy`) : état du système, chaque jour à 21:00, vers `\\10.2.121.14\sauvegarde-ad`.
+
+![Stratégie et résumé des sauvegardes](images/48-wbpolicy-vsscopybackup.png)
+
+Le journal **Microsoft-Windows-Backup** donne l'historique (ID 1 : démarrage, ID 4 : réussite, ID 14 : fin) :
+
+```powershell
+Get-WinEvent -LogName 'Microsoft-Windows-Backup' -MaxEvents 10 | Format-List TimeCreated, Id, Message
+```
+
+![Journal Backup](images/49-journal-backup.png)
+
+| Sauvegarde | Début | Fin | Résultat |
+| --- | --- | --- | --- |
+| 28/11 | 21:00 | 23:06 | ✅ ID 4 |
+| 29/11 | 21:00 | 23:05 | ✅ ID 4 |
+| 30/11 | 21:00 | aucune | ❌ interrompue par l'arrêt du labo |
+| 03/12 | **09:13** | **11:38** | ✅ **rattrapée** au démarrage de AD-DC |
+
+Contrairement à TrueNAS, la Sauvegarde Windows Server **rattrape** la sauvegarde planifiée manquée dès le démarrage du serveur. Celle du 03/12 a duré 2 h 25 au lieu de 2 h 05 : elle tournait pendant que toutes les VM du labo démarraient sur le même stockage.
+
+![Fin de la sauvegarde du 03/12](images/57-wbjob-03-12.png)
+
+![Résumé après la sauvegarde du 03/12](images/56-wbsummary-03-12.png)
+
+**Aucune sauvegarde restaurable pendant 2 h 25.** Pendant la sauvegarde de rattrapage, `wbadmin get versions` répondait « Aucune sauvegarde n'a été trouvée » (capture du journal ci-dessus) : Windows remplace l'ancienne sauvegarde par la nouvelle. Et la tâche de snapshots de `Sauvegardes/AD` (1 h) n'avait **jamais tourné**, car le labo était éteint à 1 h les 01, 02 et 03/12 : `USED` égal à `REFER` montre qu'aucun snapshot ne gardait l'ancienne copie.
+
+![Sauvegardes/AD sans snapshot](images/50-taille-sauvegardes-ad.png)
+
+Si la sauvegarde avait échoué en cours de route, il n'y aurait plus eu aucune sauvegarde de l'AD. C'est exactement le risque que couvre le snapshot de 1 h (§ 5.6).
+
+**Snapshot manuel.** Pour protéger tout de suite la nouvelle sauvegarde, j'ai pris un snapshot manuel de `Sauvegardes/AD`. Le premier, pris à 11:22, était **trop tôt** : `Get-WBJob -Previous 1` montrait encore la sauvegarde du 29/11, celle du 03/12 n'était pas finie. Je l'ai supprimé et j'en ai repris un à 11:45, après la fin (11:38).
+
+![Sauvegarde encore en cours à 11:22](images/51-wbjob-sauvegarde-en-cours.png)
+
+![Snapshot pris après la sauvegarde](images/58-snapshot-manuel-ad-complet.png)
+
+![Tâche de snapshots de 1 h](images/59-tache-snapshots-ad-pending.png)
+
+Un snapshot `manual-...` n'est **jamais supprimé automatiquement**. Je le supprime à la main une fois que la tâche de 1 h a créé son premier snapshot `auto-...`.
+
+**Sauvegarde copie ou complète.** `Get-WBPolicy` affiche `VssBackupOptions : VssCopyBackup`, alors que la stratégie devait être en `VssFullBackup`. La modification de la stratégie existante échoue :
+
+```powershell
+$policy = Get-WBPolicy -Editable
+Set-WBVssBackupOptions -Policy $policy -VssFullBackup
+Set-WBPolicy -Policy $policy
+```
+
+```
+Set-WBPolicy : Les informations d'identification entrées sont incorrectes ou ne possèdent pas
+d'autorisations en écriture sur le dossier partagé distant.
+```
+
+**Cause :** une stratégie relue avec `-Editable` ne contient pas le mot de passe de `svc-sauvegarde`, et Windows refuse de l'enregistrer sans lui. C'est sans doute pour cette raison que la stratégie était restée en mode copie le 29/11.
+
+Mais `repadmin /showbackup` montre que l'AD a bien **enregistré** la sauvegarde du 29/11 (attribut `dSASignature` à 23:05:15 sur les 5 partitions), alors qu'elle a été faite avec cette stratégie en mode copie :
+
+![Modification refusée et repadmin /showbackup](images/53-vssfull-refuse-showbackup.png)
+
+**Décision :** je garde `VssCopyBackup`, qui fonctionne. J'ai corrigé le § 5.4 en conséquence. Pour passer un jour en sauvegarde complète, il faudra recréer toute la stratégie avec `New-WBPolicy`, et pas modifier l'existante.
+
+### 7.4 Sauvegarde des configurations Linux
+
+Avec `Persistent=true`, le timer rattrape au démarrage de la VM la sauvegarde de 2 h manquée. Le résultat dépend de l'heure de démarrage :
+
+| VM | Démarrage | Résultat |
+| --- | --- | --- |
+| Client-Linux-Debian | 11:24, après TrueNAS | ✅ archive `config_2026-12-03_11-24.tar.gz` |
+| SUPERVISION | 09:07, avant que TrueNAS soit prêt | ❌ `Dependency failed`, aucune archive |
+
+![Échec du rattrapage sur SUPERVISION](images/54-supervision-echec-dependance.png)
+
+![Rattrapage réussi sur Client-Linux-Debian](images/55-debian-rattrapage-ok.png)
+
+Le journal du montage donne la cause exacte :
+
+```bash
+journalctl -b -u 'mnt-sauvegarde\x2dlinux.mount' --no-pager | tail -15
+```
+
+```
+mount error(113): could not connect to 10.2.121.14Unable to find suitable address.
+```
+
+![Erreur 113 au montage](images/60-supervision-montage-erreur-113.png)
+
+![Montage réussi sur Debian](images/61-debian-montage-ok.png)
+
+L'erreur **113** signifie « hôte injoignable » : TrueNAS n'avait pas fini de démarrer. Avec `RequiresMountsFor`, l'échec du montage a fait échouer le service **par dépendance**. systemd ne relance pas un service bloqué par une dépendance, même avec `Restart=` : SUPERVISION n'aurait pas eu de sauvegarde avant le lendemain 2 h.
+
+**Correction** (fichiers à jour dans [`scripts/`](scripts/) et [`systemd/`](systemd/)) :
+
+1. **Le script vérifie lui-même le montage.** `ls` déclenche le montage automatique, puis `findmnt -t cifs` vérifie que c'est bien le partage de TrueNAS. Sinon, le script s'arrête en erreur. Ce contrôle empêche aussi d'écrire l'archive sur le disque local de la VM, comme sur Debian le 30/11 (§ 6.7) :
+
+   ```bash
+   ls "$PARTAGE" > /dev/null
+   if ! findmnt -t cifs "$PARTAGE" > /dev/null; then
+       echo "Partage $PARTAGE non monté : TrueNAS injoignable ?" >&2
+       exit 1
+   fi
+   ```
+
+2. **Le service réessaie.** `RequiresMountsFor` est retiré. L'échec devient un échec du script lui-même, que systemd relance toutes les 15 minutes jusqu'à la réussite :
+
+   ```ini
+   [Service]
+   Type=oneshot
+   ExecStart=/usr/local/bin/sauvegarde_config.sh
+   Restart=on-failure
+   RestartSec=15min
+   ```
+
+J'ai appliqué la correction sur les deux VM, puis relancé le service : nouvelles archives à 11:52 (SUPERVISION) et à 12:19 (Debian), et métrique à jour (`1.796295126e+09` = 03/12/2026 11:52:06).
+
+![Nouveau service sur SUPERVISION](images/62-supervision-nouveau-service.png)
+
+![Nouveau service sur Debian](images/63-debian-nouveau-service.png)
+
+Sur Debian, j'avais modifié le service mais pas le script : `grep findmnt` ne trouvait rien. J'ai remplacé le script en entier par la version du dépôt, après en avoir gardé une copie dans `/root/sauvegarde_config.sh.ancien`.
+
+![Contrôle absent du script sur Debian](images/67-debian-bloc-absent.png)
+
+![Script corrigé sur Debian](images/68-debian-script-corrige.png)
+
+**Test de la reprise automatique sur SUPERVISION.** Je reproduis la panne du démarrage sans toucher à TrueNAS : une route `unreachable` rend TrueNAS injoignable pour cette VM seulement, avec la même erreur « hôte injoignable » :
+
+```bash
+umount /mnt/sauvegarde-linux
+ip route add unreachable 10.2.121.14/32
+systemctl start sauvegarde-config.service          # échoue
+systemctl status sauvegarde-config.service --no-pager
+ip route del unreachable 10.2.121.14/32            # TrueNAS de nouveau joignable
+```
+
+![Panne de TrueNAS simulée](images/64-supervision-test-panne-truenas.png)
+
+| Heure | Événement |
+| --- | --- |
+| 11:56:05 | `ls: impossible d'ouvrir le répertoire '/mnt/sauvegarde-linux': Aucun périphérique de ce type`, `status=2`, service en `activating (auto-restart)` |
+| 12:11:05 | `Scheduled restart job, restart counter is at 1` : nouvel essai automatique, 15 min plus tard |
+| 12:11:06 | `Finished`, archive `config_2026-12-03_12-11.tar.gz`, service `inactive (dead)` avec `status=0/SUCCESS` |
+
+![Reprise automatique : journal](images/65-supervision-reprise-auto-journal.png)
+
+![Reprise automatique : état du service](images/66-supervision-reprise-auto-status.png)
+
+### 7.5 Bilan : démarrage du labo
+
+| Composant | Tâche manquée pendant l'arrêt | Au redémarrage |
+| --- | --- | --- |
+| TrueNAS (snapshots, réplication) | Non rattrapée | Un point de restauration perdu par jour d'arrêt |
+| Sauvegarde Windows Server | Rattrapée au démarrage de AD-DC | ✅ |
+| Timers systemd (`Persistent=true`) | Rattrapés au démarrage de la VM | ✅ Si TrueNAS n'est pas prêt, nouvel essai toutes les 15 min |
+| Annuaire | Réplication entrante en échec si DC-SECONDAIRE est absent | Opérations FSMO refusées jusqu'à `repadmin /syncall /Ade` |
+
+Pour éviter ces problèmes, je démarre le labo dans cet ordre :
+
+1. DC-SECONDAIRE ;
+2. AD-DC ;
+3. TrueNAS, puis j'attends que son interface web réponde ;
+4. SUPERVISION et Client-Linux-Debian ;
+5. sur AD-DC, je vérifie `repadmin /showrepl`.
+
+En entreprise, les serveurs tournent en continu et la question ne se pose qu'après une coupure. L'alerte `SauvegardeEnRetard` de l'étape 6 signalera une sauvegarde Linux manquée.
+
+### 7.6 Résultats
+
+| Test | Résultat attendu | Résultat obtenu |
+| --- | --- | --- |
+| Snapshot quotidien de 20 h sur `Stockage/Services` | Un snapshot chaque soir | ✅ 27 au 30/11 ; 01 et 02/12 manquants (TrueNAS éteint) |
+| Réplication automatique de 20 h | Mêmes snapshots sur `Sauvegardes/Services` | ✅ 5 snapshots sur les 9 datasets, identiques à la source |
+| Snapshot horaire | Un snapshot par heure si des fichiers ont changé | ⏳ aucune modification pendant les plages de la tâche ; à tester |
+| Corbeille AD sur les deux DC | `EnabledScopes` non vide | ✅ |
+| Sauvegarde de l'état du système | Une réussite chaque soir | ✅ 28/11, 29/11 et 03/12 (rattrapage) ; 30/11 interrompue par l'arrêt du labo |
+| Sauvegarde enregistrée par l'AD | Date récente dans `repadmin /showbackup` | ✅ 29/11/2026 23:05:15, en mode copie |
+| Snapshot de 1 h de `Sauvegardes/AD` | Un snapshot `auto-...` chaque nuit | ⏳ jamais lancé (labo éteint) ; snapshot manuel pris le 03/12 à 11:45 ; à vérifier le 04/12 |
+| Rattrapage de la sauvegarde Linux au démarrage | Nouvelle archive | ✅ Debian ; ❌ SUPERVISION avant correction |
+| Reprise automatique si TrueNAS est injoignable | Nouvel essai et réussite 15 min plus tard | ✅ SUPERVISION, 11:56 → 12:11 |
