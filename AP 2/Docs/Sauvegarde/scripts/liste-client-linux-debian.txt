@@ -1,0 +1,10 @@
+/etc/clamav/
+/etc/systemd/system/clamav-daemon.socket.d/
+/etc/systemd/system/clamonacc.service
+/etc/systemd/system/scan-home-hebdo.service
+/etc/systemd/system/scan-home-hebdo.timer
+/etc/systemd/system/clamav-exporter.service
+/usr/local/bin/scan_cvs.sh
+/usr/local/bin/clamav_metrics.sh
+/var/spool/cron/crontabs/root
+/etc/NetworkManager/system-connections/
