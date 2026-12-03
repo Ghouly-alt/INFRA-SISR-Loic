@@ -33,7 +33,7 @@
     "to": "now"
   },
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "description": "Âge et résultat des sauvegardes : configurations Linux (SUPERVISION, Client-Linux-Debian) et état du système de AD-DC (AP 2 GSBLOLO)",
   "annotations": {
     "list": []
@@ -191,7 +191,11 @@
         "textMode": "value_and_name",
         "orientation": "auto",
         "wideLayout": true,
-        "showPercentChange": false
+        "showPercentChange": false,
+        "text": {
+          "titleSize": 14,
+          "valueSize": 24
+        }
       }
     },
     {
@@ -357,7 +361,7 @@
               "options": {
                 "0": {
                   "text": "Non",
-                  "color": "text",
+                  "color": "green",
                   "index": 0
                 },
                 "1": {
@@ -379,7 +383,7 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "background",
+        "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "auto",
         "textMode": "value_and_name",
