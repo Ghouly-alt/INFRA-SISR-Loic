@@ -4,8 +4,8 @@ Je présente ici la mise en place de la sauvegarde de mon infrastructure, avec m
 
 > **Prérequis :** TrueNAS (VM 803, 10.2.121.14) est installé, relié à l'annuaire et partage déjà les dossiers des services (voir la documentation [TrueNAS](../../../Structure%20du%20r%C3%A9seau/Docs/TrueNAS/TrueNAS.md)).
 >
-> **Date de réalisation :** 27/11/2026 (étapes 1 à 3)
-> **État :** étapes 1 à 3 terminées et testées.
+> **Date de réalisation :** 27/11/2026 (étapes 1 à 3), 29/11/2026 (étape 4), 30/11/2026 (étape 5)
+> **État :** étapes 1 à 5 terminées et testées.
 
 ---
 
@@ -15,6 +15,8 @@ Je présente ici la mise en place de la sauvegarde de mon infrastructure, avec m
 2. [Dépannage : erreurs rencontrées](#2-dépannage--erreurs-rencontrées)
 3. [Étape 2 : snapshots des partages et Versions précédentes](#3-étape-2--snapshots-des-partages-et-versions-précédentes)
 4. [Étape 3 : réplication vers le pool Sauvegardes](#4-étape-3--réplication-vers-le-pool-sauvegardes)
+5. [Étape 4 : corbeille AD et sauvegarde de l'état du système](#5-étape-4--corbeille-ad-et-sauvegarde-de-létat-du-système)
+6. [Étape 5 : sauvegarde des configurations Linux](#6-étape-5--sauvegarde-des-configurations-linux)
 
 ---
 
@@ -316,3 +318,316 @@ Symlink-unsafe method called with absolute path(s): /mnt/Stockage/Services, Stoc
 ![Erreur de chemin absolu](images/23-erreur-chemin-absolu.jpg)
 
 **Cause :** pour une réplication, TrueNAS attend des **noms de datasets ZFS** (`Stockage/Services`), pas des chemins de montage (`/mnt/...`). **Correction :** saisir `Stockage/Services` et `Sauvegardes/Services`, ou choisir les datasets dans l'arborescence sous le champ.
+
+---
+
+## 5. Étape 4 : corbeille AD et sauvegarde de l'état du système
+
+L'annuaire est protégé à deux niveaux :
+- la **corbeille AD** permet de récupérer un objet supprimé par erreur (compte, groupe, OU) en quelques minutes, sans restaurer de sauvegarde ;
+- la **sauvegarde de l'état du système** de AD-DC (base AD, SYSVOL, DNS, registre) permet de restaurer le contrôleur de domaine entier s'il est corrompu.
+
+Je sauvegarde AD-DC, qui porte les rôles FSMO. DC-SECONDAIRE est une réplique : il n'a pas besoin d'une sauvegarde séparée pour ce projet.
+
+### 5.1 Activer la corbeille AD
+
+La corbeille exige un niveau fonctionnel de forêt **Windows2008R2Forest** ou plus récent. Ma forêt est en **Windows2016Forest**.
+
+```powershell
+Get-ADForest | Select-Object ForestMode
+Enable-ADOptionalFeature -Identity 'Recycle Bin Feature' -Scope ForestOrConfigurationSet -Target 'gsblolo.local'
+Get-ADOptionalFeature -Filter 'Name -like "Recycle*"' | Select-Object Name, EnabledScopes
+```
+
+> ⚠️ L'activation de la corbeille est **irréversible** : on ne peut plus la désactiver ensuite. Elle est sans danger pour le domaine et recommandée par Microsoft.
+
+`EnabledScopes` n'est plus vide : la corbeille est active. Elle sera testée avec le scénario **S1** du PRA (suppression de l'OU `Test-PRA`).
+
+### 5.2 Installer la Sauvegarde Windows Server
+
+```powershell
+Install-WindowsFeature Windows-Server-Backup
+```
+
+### 5.3 Droits du compte svc-sauvegarde
+
+À la première tentative, `Set-WBPolicy` a échoué, et `Start-WBBackup` aussi, par conséquence : aucune stratégie n'était enregistrée (`Get-WBPolicy` vide).
+
+**Cause :** une sauvegarde planifiée vers un partage réseau s'exécute sous le compte fourni, ici `svc-sauvegarde`. Windows exige que ce compte soit membre des **Administrateurs** ou des **Opérateurs de sauvegarde** de la machine. Sur un contrôleur de domaine, il n'y a pas de groupes locaux : ce sont les groupes **Builtin** du domaine qui comptent.
+
+**Correction :** j'ai ajouté `svc-sauvegarde` au groupe **Opérateurs de sauvegarde**, qui suffit, plutôt qu'aux Administrateurs. J'utilise le SID du groupe (`S-1-5-32-551`), qui est le même quelle que soit la langue de Windows :
+
+```powershell
+Add-ADGroupMember -Identity 'S-1-5-32-551' -Members 'svc-sauvegarde'
+```
+
+> ⚠️ **Sécurité :** les Opérateurs de sauvegarde ont des droits forts sur un contrôleur de domaine. Ils peuvent lire tous les fichiers pour les sauvegarder, ouvrir une session sur le DC et l'arrêter. C'est le minimum exigé par la Sauvegarde Windows. Le mot de passe de `svc-sauvegarde` est long, connu de moi seul, et ce compte ne sert jamais à se connecter (voir les [limites](../../README.md#8-limites-et-améliorations)).
+
+### 5.4 Planifier la sauvegarde
+
+La stratégie sauvegarde l'état du système chaque soir à **21 h** vers `\\10.2.121.14\sauvegarde-ad`, avec le compte `svc-sauvegarde` (`Get-Credential` ouvre une fenêtre pour saisir son mot de passe) :
+
+```powershell
+$policy = New-WBPolicy
+Add-WBSystemState -Policy $policy
+$cred = Get-Credential 'GSBLOLO\svc-sauvegarde'
+$target = New-WBBackupTarget -NetworkPath '\\10.2.121.14\sauvegarde-ad' -Credential $cred
+Add-WBBackupTarget -Policy $policy -Target $target
+Set-WBVssBackupOptions -Policy $policy -VssFullBackup
+Set-WBSchedule -Policy $policy -Schedule 21:00
+Set-WBPolicy -Policy $policy
+```
+
+`Get-WBPolicy` affiche ensuite `SystemState : True`, la cible `\\10.2.121.14\sauvegarde-ad` et l'horaire 21:00.
+
+**Pourquoi `-VssFullBackup` :** ma première stratégie, créée sans cette ligne, utilisait l'option par défaut `VssCopyBackup`. Une sauvegarde « copie » n'est pas enregistrée comme sauvegarde par l'Active Directory, et le DC finit par signaler dans ses journaux (événement **2089**) qu'il n'a jamais été sauvegardé. Pour un contrôleur de domaine, il faut une sauvegarde **complète**. Je vérifie le réglage avec :
+
+```powershell
+Get-WBVssBackupOptions -Policy (Get-WBPolicy)
+```
+
+Résultat attendu : `VssFullBackup`.
+
+### 5.5 Première sauvegarde
+
+La première sauvegarde est longue à démarrer. Windows liste d'abord tous les fichiers de l'état du système : plus de 180 000, car le magasin de composants `C:\Windows\WinSxS` y est inclus, en plus de l'AD, de SYSVOL et du registre. Il prépare ensuite le cliché VSS et crée le fichier `.vhdx` sur TrueNAS. Le pourcentage reste donc un moment à 0 %.
+
+La sauvegarde planifiée du **29/11/2026** a duré **2 h 05** (21:00 à 23:05) et s'est terminée sans erreur (`JobState : Completed`, `HResult : 0`) :
+
+```powershell
+Get-WBJob -Previous 1
+Get-WBSummary
+```
+
+![Résultat de la dernière sauvegarde](images/26-wbjob.png)
+
+![Résumé des sauvegardes](images/27-wbsummary.png)
+
+`Get-WBSummary` montre une seule version (`NumberOfVersions : 1`) : sur un partage réseau, Windows ne garde que la dernière sauvegarde et écrase la précédente. L'historique est donc assuré par des snapshots ZFS sur TrueNAS (§ 5.6).
+
+### 5.6 Snapshots de Sauvegardes/AD
+
+**Taille d'une sauvegarde.** Mesurée depuis AD-DC à travers le partage, la sauvegarde fait **16,14 Gio** :
+
+```powershell
+"{0:N2} Gio" -f ((Get-ChildItem \\10.2.121.14\sauvegarde-ad -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1GB)
+```
+
+Sur TrueNAS, grâce à la compression ZFS, le dataset `Sauvegardes/AD` n'occupe que **9,81 Gio**. Il reste **37,67 Gio** libres dans le pool `Sauvegardes`.
+
+![Espace occupé par Sauvegardes/AD](images/29-taille-sauvegarde-ad.png)
+
+**Choix de la conservation.** Chaque soir, Windows réécrit une copie **complète** de la sauvegarde. Un snapshot garde donc une sauvegarde entière, et pas seulement quelques blocs modifiés comme pour les partages des services. Pendant la sauvegarde de 21 h, la nouvelle copie s'ajoute à celles gardées par les snapshots :
+
+| Conservation | Place nécessaire (environ 10 Gio par copie) | Possible avec 47 Gio ? |
+| --- | --- | --- |
+| 1 jour | 2 copies, environ 20 Gio | ✅ marge d'environ 18 Gio |
+| 7 jours (prévu au cahier des charges) | 8 copies, environ 80 Gio | ❌ |
+
+J'ai donc choisi une conservation de **1 jour** au lieu des 7 jours prévus : je peux toujours revenir à la sauvegarde de la veille. Garder plus de versions demanderait d'agrandir le disque `TRUENAS0003` (environ 10 Gio par jour de conservation en plus).
+
+**Tâche de snapshots.** Dans **Data Protection > Periodic Snapshot Tasks > Add** :
+
+| Champ | Valeur | Raison |
+| --- | --- | --- |
+| Dataset | `Sauvegardes/AD` | |
+| Recursive | non | Le dataset n'a pas d'enfants |
+| Snapshot Lifetime | 1 jour | Voir le calcul ci-dessus |
+| Naming Schema | `auto-%Y-%m-%d_%H-%M` | Seule tâche sur ce dataset : pas de conflit de noms |
+| Planification (cron) | `0 1 * * *` : tous les jours à 1 h | Après la fin de la sauvegarde de 21 h (2 h 05 la première fois), avec de la marge |
+| Allow Taking Empty Snapshots | oui | Un snapshot chaque nuit, même si la sauvegarde n'a rien écrit |
+
+À chaque exécution, TrueNAS supprime le snapshot de la veille. Il en reste donc un seul, qui contient encore la copie précédente pendant la sauvegarde de 21 h : si celle-ci échoue en cours d'écriture, la sauvegarde de la veille reste restaurable.
+
+![Tâche de snapshots de Sauvegardes/AD](images/30-tache-snapshots-ad.png)
+
+### 5.7 Tests
+
+| Test | Résultat attendu | Résultat obtenu |
+| --- | --- | --- |
+| Corbeille AD | `EnabledScopes` non vide | ✅ |
+| Sauvegarde Windows Server installée | `Success : True` | ✅ |
+| Stratégie enregistrée | `SystemState : True`, cible `sauvegarde-ad`, 21:00 | ✅ |
+| Sauvegarde de l'état du système | `JobState : Completed`, `HResult : 0` | ✅ 29/11/2026, 21:00 à 23:05 |
+| Sauvegarde complète (VSS) | `VssFullBackup` | ⏳ à vérifier |
+| Snapshot de `Sauvegardes/AD` | Un snapshot `auto-..._01-00` chaque nuit | ⏳ à vérifier le 01/12/2026 |
+
+### 5.8 Dépannage : interface de TrueNAS inaccessible
+
+Pour relever la taille de la sauvegarde, je n'arrivais plus à ouvrir l'interface web de TrueNAS depuis mon PC. Depuis AD-DC, TrueNAS répondait pourtant sur les ports 443 (HTTPS), 80 (HTTP) et 445 (SMB) :
+
+```powershell
+Test-NetConnection 10.2.121.14 -Port 443
+```
+
+![TrueNAS joignable depuis AD-DC](images/28-truenas-joignable-depuis-ad.png)
+
+**Cause :** TrueNAS fonctionnait. C'est mon PC Windows qui est sur un autre réseau, sans route vers `10.2.121.0/24` (même cause que dans l'[AP 1](../../../AP%201/Supervision/Supervision.md#122-pc-windows-sans-route-vers-le-réseau-du-labo)). **Correction :** ouvrir l'interface depuis une machine du labo (`https://10.2.121.14`). Le certificat est auto-signé : il faut accepter l'avertissement du navigateur.
+
+TrueNAS ferme aussi la session après quelques minutes d'inactivité. Pour les tests, le délai peut être allongé dans **System > Advanced Settings > Access > Session Timeout** (en secondes, par exemple `3600` pour une heure).
+
+---
+
+## 6. Étape 5 : sauvegarde des configurations Linux
+
+Sur **SUPERVISION** (10.2.121.15) et **Client-Linux-Debian** (10.2.121.12), un script archive chaque nuit les fichiers de configuration vers le partage `\\10.2.121.14\sauvegarde-linux`. En cas de perte d'une VM, je réinstalle Debian et les paquets, puis je restaure l'archive (scénario **S6** du PRA). Seules les configurations sont sauvegardées : le reste se réinstalle.
+
+| Fichier du dépôt | Emplacement sur les VM |
+| --- | --- |
+| [`scripts/sauvegarde_config.sh`](scripts/sauvegarde_config.sh) | `/usr/local/bin/sauvegarde_config.sh` |
+| [`systemd/sauvegarde-config.service`](systemd/sauvegarde-config.service) | `/etc/systemd/system/sauvegarde-config.service` |
+| [`systemd/sauvegarde-config.timer`](systemd/sauvegarde-config.timer) | `/etc/systemd/system/sauvegarde-config.timer` |
+| [`scripts/liste-supervision.txt`](scripts/liste-supervision.txt) | `/etc/sauvegarde/liste.txt` sur SUPERVISION |
+| [`scripts/liste-client-linux-debian.txt`](scripts/liste-client-linux-debian.txt) | `/etc/sauvegarde/liste.txt` sur Client-Linux-Debian |
+
+Toutes les commandes sont lancées en `root`.
+
+### 6.1 Se connecter en root
+
+Sur Debian, SSH refuse par défaut la connexion de `root` par mot de passe (`PermitRootLogin prohibit-password`) : même le bon mot de passe donne `Permission denied`.
+
+![Connexion SSH de root refusée](images/31-ssh-root-refuse.png)
+
+Je me connecte donc avec mon compte utilisateur, puis je passe `root` avec `su -`, qui demande le mot de passe de `root` :
+
+```bash
+ssh supervison1@10.2.121.15
+su -
+```
+
+Je n'ai **pas** activé `PermitRootLogin yes` : autoriser `root` en SSH par mot de passe affaiblirait la sécurité de la VM.
+
+### 6.2 Monter le partage de sauvegarde
+
+```bash
+apt update && apt install -y cifs-utils
+mkdir -p /mnt/sauvegarde-linux /etc/sauvegarde
+nano /root/.smb-sauvegarde
+chmod 600 /root/.smb-sauvegarde
+```
+
+Le fichier `/root/.smb-sauvegarde` contient les identifiants de `svc-sauvegarde`. Le mot de passe n'apparaît jamais dans le script ni dans ce dépôt :
+
+```
+username=svc-sauvegarde
+password=...
+domain=GSBLOLO
+```
+
+Montage dans `/etc/fstab` :
+
+```bash
+echo '//10.2.121.14/sauvegarde-linux /mnt/sauvegarde-linux cifs credentials=/root/.smb-sauvegarde,vers=3.0,noauto,x-systemd.automount,file_mode=0600,dir_mode=0700 0 0' >> /etc/fstab
+systemctl daemon-reload
+systemctl restart remote-fs.target
+```
+
+| Option | Rôle |
+| --- | --- |
+| `noauto,x-systemd.automount` | Le partage est monté au premier accès : la VM démarre même si TrueNAS est éteint |
+| `file_mode=0600,dir_mode=0700` | Seul `root` peut lire les archives depuis la VM |
+| `vers=3.0` | SMB 3, jamais l'ancien SMB 1 |
+
+Test du montage et de l'écriture :
+
+```bash
+ls /mnt/sauvegarde-linux && findmnt /mnt/sauvegarde-linux
+touch /mnt/sauvegarde-linux/test && rm /mnt/sauvegarde-linux/test && echo ECRITURE_OK
+```
+
+`findmnt` affiche deux lignes : le point de montage automatique (`autofs`), puis le partage monté (`cifs`).
+
+![Montage du partage sur SUPERVISION](images/32-montage-supervision.png)
+
+### 6.3 Liste des fichiers sauvegardés
+
+| Machine | Fichiers sauvegardés |
+| --- | --- |
+| SUPERVISION | `/etc/prometheus/`, `/etc/default/prometheus`, `/etc/grafana/`, `/var/lib/grafana/grafana.db` (tableaux de bord) |
+| Client-Linux-Debian | `/etc/clamav/`, le drop-in `clamav-daemon.socket.d/`, `clamonacc.service`, `scan-home-hebdo.service` et `.timer`, `clamav-exporter.service`, `scan_cvs.sh`, `clamav_metrics.sh`, la crontab de `root`, `/etc/NetworkManager/system-connections/` (IP fixe) |
+
+Par rapport au cahier des charges :
+- `scan-home-hebdo.*` est écrit en **deux lignes** (`.service` et `.timer`) : `tar --files-from` ne comprend pas les `*` et chercherait un fichier qui s'appelle vraiment `scan-home-hebdo.*` ;
+- j'ai ajouté sur Client-Linux-Debian `clamav_metrics.sh`, la crontab de `root` (qui lance `scan_cvs.sh` et `clamav_metrics.sh`) et le drop-in du socket de clamd, mis en place dans l'[AP 1](../../../AP%201/Supervision/Supervision.md).
+
+> ⚠️ L'archive de SUPERVISION contient `/etc/grafana/ldap.toml`, donc le mot de passe en clair du compte de service de Grafana. Elle est protégée par les droits du partage `sauvegarde-linux` (réservé à `svc-sauvegarde` et aux Admins du domaine) et par `file_mode=0600`.
+
+### 6.4 Le script
+
+Le script [`sauvegarde_config.sh`](scripts/sauvegarde_config.sh) :
+1. crée l'archive `config_AAAA-MM-JJ_HH-MM.tar.gz` dans un dossier au nom de la machine (`hostname -s`) ;
+2. vérifie qu'elle est lisible (`tar -tzf`) ;
+3. supprime les archives de plus de 14 jours ;
+4. écrit la date de la réussite dans `/var/lib/prometheus/node-exporter/sauvegarde.prom`, lu par le collecteur textfile de node_exporter (même mécanisme que `clamav_metrics.sh` dans l'AP 1).
+
+Avec `set -euo pipefail`, le script s'arrête à la première erreur : la date de réussite n'est alors pas mise à jour, et l'alerte de l'étape 6 se déclenchera.
+
+**Un code de `tar` toléré :** `tar` renvoie le code **1** quand un fichier change pendant sa lecture. C'est possible pour `grafana.db` si Grafana écrit dedans au même moment. Sans tolérance, le script échouerait pour rien. Le code **2** (fichier absent, partage inaccessible) fait toujours échouer le script :
+
+```bash
+tar -czf "$ARCHIVE" --files-from="$LISTE" || [ $? -eq 1 ]
+```
+
+### 6.5 Lancement automatique
+
+Le service [`sauvegarde-config.service`](systemd/sauvegarde-config.service) lance le script, et le timer [`sauvegarde-config.timer`](systemd/sauvegarde-config.timer) le déclenche chaque nuit à **2 h**. `Persistent=true` rattrape le lancement si la VM était éteinte à 2 h.
+
+`RequiresMountsFor=/mnt/sauvegarde-linux` fait monter le partage avant le lancement du script.
+
+```bash
+systemctl daemon-reload
+systemctl enable --now sauvegarde-config.timer
+```
+
+### 6.6 Tests
+
+Je lance le service une fois à la main, puis je vérifie l'archive, la métrique et le timer :
+
+```bash
+systemctl start sauvegarde-config.service
+systemctl status sauvegarde-config.service --no-pager
+ls -lh /mnt/sauvegarde-linux/$(hostname -s)/
+tar -tzf /mnt/sauvegarde-linux/$(hostname -s)/config_*.tar.gz
+curl -s localhost:9100/metrics | grep ^sauvegarde
+systemctl list-timers sauvegarde-config.timer --no-pager
+```
+
+**SUPERVISION :** archive de 279 Ko dans `Supervision/`.
+
+![Sauvegarde de SUPERVISION](images/33-sauvegarde-supervision.png)
+
+**Client-Linux-Debian :** archive de 5,6 Ko dans `debian/`, avec la configuration de ClamAV, les unités systemd, les scripts, la crontab et la connexion réseau.
+
+![Sauvegarde de Client-Linux-Debian](images/38-sauvegarde-debian.png)
+
+| Test | Résultat attendu | SUPERVISION | Client-Linux-Debian |
+| --- | --- | --- | --- |
+| Montage du partage et écriture | `cifs` monté, `ECRITURE_OK` | ✅ | ✅ |
+| Lancement manuel du service | `status=0/SUCCESS` | ✅ | ✅ |
+| Archive sur TrueNAS | Archive lisible, droits `-rw-------` | ✅ 279 Ko | ✅ 5,6 Ko |
+| Métrique exposée par node_exporter | `sauvegarde_derniere_reussite_timestamp_seconds` | ✅ | ✅ |
+| Timer activé | Prochain lancement à 2 h | ✅ | ✅ |
+| Lancement automatique de 2 h | Nouvelle archive chaque nuit | ⏳ à vérifier le 01/12/2026 | ⏳ à vérifier le 01/12/2026 |
+
+### 6.7 Dépannage : erreurs sur Client-Linux-Debian
+
+Sur Client-Linux-Debian, j'avais créé les unités systemd sans faire le montage ni créer le script et la liste. Les erreurs se sont enchaînées :
+
+| Erreur | Cause | Correction |
+| --- | --- | --- |
+| `status=203/EXEC` et `Failed to locate executable /usr/local/bin/sauvegarde_config.sh: No such file or directory` | Le script n'existait pas : systemd n'a rien pu lancer | Créer le script et le rendre exécutable (`chmod 750`) |
+| `status=1/FAILURE`, archive de **0 octet** | `tar: /etc/sauvegarde/liste.txt : stat impossible` : la liste n'existait pas | Créer `/etc/sauvegarde/liste.txt` |
+| Archive avec les droits `-rw-r--r--` au lieu de `-rw-------` | Pas de ligne dans `/etc/fstab` : le partage n'était pas monté et l'archive était écrite sur le disque local de la VM | Faire le montage (§ 6.2), puis supprimer le dossier local `/mnt/sauvegarde-linux/debian` |
+
+![Erreur 203/EXEC](images/34-erreur-203-exec.png)
+
+![Journal : script introuvable](images/35-erreur-script-absent.png)
+
+![Archive vide](images/36-archive-vide.png)
+
+![Journal : liste introuvable](images/37-erreur-liste-absente.png)
+
+**Leçons :**
+- `journalctl -u sauvegarde-config.service` donne la vraie cause d'un échec, que `systemctl status` ne montre pas toujours ;
+- les droits de l'archive montrent où elle a été écrite : `-rw-------` sur le partage (`file_mode=0600`), `-rw-r--r--` sur le disque local ;
+- `RequiresMountsFor` ne protège que si le montage est déclaré dans `/etc/fstab` : il faut toujours tester le montage (§ 6.2) avant le script.

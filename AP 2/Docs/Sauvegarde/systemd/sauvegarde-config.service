@@ -1,0 +1,9 @@
+[Unit]
+Description=Archive des fichiers de configuration vers TrueNAS
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/sauvegarde-linux
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sauvegarde_config.sh

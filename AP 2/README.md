@@ -2,7 +2,7 @@
 
 > 🚧 **Cahier des charges.** Cette page décrit ce que je vais mettre en place. Les captures et les résultats des tests seront ajoutés au fur et à mesure.
 >
-> 📘 **Documentation détaillée : [Sauvegarde.md](Docs/Sauvegarde/Sauvegarde.md)** (étapes 1 à 3 terminées le 27/11/2026, avec captures et dépannage). L'avancement est en [section 7](#7-avancement).
+> 📘 **Documentation détaillée : [Sauvegarde.md](Docs/Sauvegarde/Sauvegarde.md)** (étapes 1 à 3 terminées le 27/11/2026, étape 4 le 29/11/2026 et étape 5 le 30/11/2026, avec captures et dépannage). L'avancement est en [section 7](#7-avancement).
 
 ## 1. Contexte et besoin
 
@@ -104,17 +104,22 @@ Dans **Data Protection > Replication Tasks** : réplication **locale** de `Stock
    ```powershell
    Install-WindowsFeature Windows-Server-Backup
    ```
-3. **Planifier la sauvegarde de l'état du système** (AD, SYSVOL, DNS, registre) chaque soir à 21 h vers `\\10.2.121.14\sauvegarde-ad`, avec le compte `svc-sauvegarde` :
+3. **Donner le droit de sauvegarder à `svc-sauvegarde` :** une sauvegarde planifiée vers un partage réseau exige un compte membre des **Opérateurs de sauvegarde** (ou des Administrateurs). Sur un DC, c'est le groupe Builtin du domaine (SID `S-1-5-32-551`) :
+   ```powershell
+   Add-ADGroupMember -Identity 'S-1-5-32-551' -Members 'svc-sauvegarde'
+   ```
+4. **Planifier la sauvegarde de l'état du système** (AD, SYSVOL, DNS, registre) chaque soir à 21 h vers `\\10.2.121.14\sauvegarde-ad`, avec le compte `svc-sauvegarde`. Pour un DC, la sauvegarde doit être **complète** (`VssFullBackup`) : une sauvegarde « copie » n'est pas enregistrée par l'AD (événement 2089).
    ```powershell
    $policy = New-WBPolicy
    Add-WBSystemState -Policy $policy
    $cred   = Get-Credential 'GSBLOLO\svc-sauvegarde'
    $target = New-WBBackupTarget -NetworkPath '\\10.2.121.14\sauvegarde-ad' -Credential $cred
    Add-WBBackupTarget -Policy $policy -Target $target
+   Set-WBVssBackupOptions -Policy $policy -VssFullBackup
    Set-WBSchedule -Policy $policy -Schedule 21:00
    Set-WBPolicy -Policy $policy
    ```
-4. **Garder plusieurs versions :** sur un partage réseau, Windows ne conserve que la **dernière** sauvegarde et écrase la précédente. J'ajoute donc une tâche de snapshots quotidiens sur `Sauvegardes/AD` (conservation 7 jours) pour garder un historique.
+5. **Garder une version de plus :** sur un partage réseau, Windows ne conserve que la **dernière** sauvegarde et écrase la précédente. J'ajoute donc une tâche de snapshots quotidiens sur `Sauvegardes/AD`, à 1 h. Chaque snapshot garde une sauvegarde complète (environ 10 Gio après compression) : la conservation est de **1 jour** et non 7, car 7 jours ne tiennent pas dans les 47 Gio du pool `Sauvegardes` (calcul dans la [doc](Docs/Sauvegarde/Sauvegarde.md#56-snapshots-de-sauvegardesad)).
 
 Je sauvegarde AD-DC, qui porte les rôles FSMO. DC-SECONDAIRE est une réplique : il n'a pas besoin d'une sauvegarde séparée pour ce projet.
 
@@ -127,7 +132,9 @@ Sur **SUPERVISION** (10.2.121.15) et **Client-Linux-Debian** (10.2.121.12), un s
 | Machine | Fichiers sauvegardés |
 | --- | --- |
 | SUPERVISION | `/etc/prometheus/`, `/etc/default/prometheus`, `/etc/grafana/`, `/var/lib/grafana/grafana.db` (tableaux de bord) |
-| Client-Linux-Debian | `/etc/clamav/`, `/usr/local/bin/scan_cvs.sh`, `/etc/systemd/system/clamonacc.service`, `/etc/systemd/system/scan-home-hebdo.*`, l'unité de clamav_exporter, `/etc/NetworkManager/system-connections/` (IP fixe) |
+| Client-Linux-Debian | `/etc/clamav/`, `/etc/systemd/system/clamav-daemon.socket.d/`, `/usr/local/bin/scan_cvs.sh`, `/usr/local/bin/clamav_metrics.sh`, `/etc/systemd/system/clamonacc.service`, `/etc/systemd/system/scan-home-hebdo.service` et `.timer`, `/etc/systemd/system/clamav-exporter.service`, la crontab de `root`, `/etc/NetworkManager/system-connections/` (IP fixe) |
+
+Les listes exactes sont dans [`Docs/Sauvegarde/scripts/`](Docs/Sauvegarde/scripts/). `tar --files-from` ne comprend pas les `*` : chaque fichier est écrit en entier.
 
 **Montage du partage** (paquet `cifs-utils`), dans `/etc/fstab` :
 
@@ -155,7 +162,9 @@ METRIQUE="/var/lib/prometheus/node-exporter/sauvegarde.prom"
 mkdir -p "$DEST"
 ARCHIVE="$DEST/config_$DATE.tar.gz"
 
-tar -czf "$ARCHIVE" --files-from="$LISTE"
+# Code 1 de tar = un fichier a changé pendant la lecture (ex. grafana.db) : toléré.
+# Code 2 = erreur grave (fichier absent, partage inaccessible) : le script s'arrête.
+tar -czf "$ARCHIVE" --files-from="$LISTE" || [ $? -eq 1 ]
 tar -tzf "$ARCHIVE" > /dev/null          # vérifie que l'archive est lisible
 
 find "$DEST" -name 'config_*.tar.gz' -mtime +"$CONSERVATION_JOURS" -delete
@@ -166,7 +175,7 @@ echo "sauvegarde_derniere_reussite_timestamp_seconds $(date +%s)" > "$METRIQUE.t
 mv "$METRIQUE.tmp" "$METRIQUE"
 ```
 
-Avec `set -e`, le script s'arrête à la première erreur : la date de réussite n'est alors pas mise à jour et l'alerte de la section 4.6 se déclenche. Le script est lancé chaque nuit à 2 h par un service et un timer systemd, comme le scan hebdomadaire de ClamAV.
+Avec `set -e`, le script s'arrête à la première erreur : la date de réussite n'est alors pas mise à jour et l'alerte de la section 4.6 se déclenche. Le script est lancé chaque nuit à 2 h par un service et un timer systemd ([`systemd/`](Docs/Sauvegarde/systemd/)), comme le scan hebdomadaire de ClamAV. Le service déclare `RequiresMountsFor=/mnt/sauvegarde-linux` pour que le partage soit monté avant le lancement.
 
 > Le dossier `/var/lib/prometheus/node-exporter` est celui du collecteur *textfile* du paquet Debian. Si node_exporter a été installé autrement, j'utilise le dossier passé à `--collector.textfile.directory`.
 
@@ -237,8 +246,9 @@ Chaque scénario est **joué pour de vrai**, chronométré et documenté avec de
 | Onglet **Versions précédentes** sur un fichier d'un partage | Les snapshots apparaissent | ✅ snapshot de 14:22 visible, dossier supprimé puis restauré (27/11/2026) |
 | Utilisateur de l'Accueil qui ouvre `\\10.2.121.14\sauvegarde-ad` | Accès refusé | ✅ Accès refusé (`Y.braite`, 27/11/2026, aussi sur `sauvegarde-linux`) |
 | Réplication vers `Sauvegardes/Services` | Tâche en état **Finished**, données identiques | ✅ **SUCCESS** au premier lancement (27/11/2026), 9 datasets répliqués en lecture seule ; exécution automatique de 20 h à vérifier le 28/11 |
-| Sauvegarde de l'état du système de AD-DC | Événement de réussite dans le journal Backup | ⏳ |
-| Script `sauvegarde_config.sh` | Archive créée et lisible, métrique mise à jour | ⏳ |
+| Sauvegarde de l'état du système de AD-DC | Événement de réussite dans le journal Backup | ✅ `Completed`, `HResult 0` (29/11/2026, 21:00 à 23:05) ; option `VssFullBackup` à vérifier |
+| Snapshot quotidien de `Sauvegardes/AD` | Un snapshot chaque nuit à 1 h, conservé 1 jour | ⏳ tâche créée le 30/11/2026, à vérifier le 01/12 |
+| Script `sauvegarde_config.sh` | Archive créée et lisible, métrique mise à jour | ✅ SUPERVISION (279 Ko) et Client-Linux-Debian (5,6 Ko), 30/11/2026 ; lancement automatique de 2 h à vérifier le 01/12 |
 | Arrêt du montage SMB, puis lancement du script | Le script échoue, l'alerte **SauvegardeEnRetard** passe en *firing* après 26 h (ou avec un seuil réduit pour le test) | ⏳ |
 | Scénarios S1 à S7 | Service rétabli dans le RTO visé | ⏳ |
 
@@ -249,8 +259,8 @@ Chaque scénario est **joué pour de vrai**, chronométré et documenté avec de
 | 1 | Disque supplémentaire, pool `Sauvegardes`, compte `svc-sauvegarde` ([doc](Docs/Sauvegarde/Sauvegarde.md#1-étape-1--pool-sauvegardes-compte-de-service-et-partages)) | ✅ 27/11/2026 |
 | 2 | Snapshots de `Stockage/Services` et Versions précédentes ([doc](Docs/Sauvegarde/Sauvegarde.md#3-étape-2--snapshots-des-partages-et-versions-précédentes)) | ✅ 27/11/2026 |
 | 3 | Réplication vers `Sauvegardes/Services` ([doc](Docs/Sauvegarde/Sauvegarde.md#4-étape-3--réplication-vers-le-pool-sauvegardes)) | ✅ 27/11/2026 |
-| 4 | Corbeille AD et sauvegarde de l'état du système de AD-DC | ⏳ |
-| 5 | Sauvegarde des configurations Linux | ⏳ |
+| 4 | Corbeille AD et sauvegarde de l'état du système de AD-DC ([doc](Docs/Sauvegarde/Sauvegarde.md#5-étape-4--corbeille-ad-et-sauvegarde-de-létat-du-système)) | ✅ 29/11/2026 |
+| 5 | Sauvegarde des configurations Linux ([doc](Docs/Sauvegarde/Sauvegarde.md#6-étape-5--sauvegarde-des-configurations-linux)) | ✅ 30/11/2026 |
 | 6 | Alertes Prometheus et panneau Grafana | ⏳ |
 | 7 | (Facultatif) Sauvegardes vzdump | ⏳ |
 | 8 | Scénarios S1 à S7 joués et chronométrés | ⏳ |
@@ -261,6 +271,9 @@ Chaque scénario est **joué pour de vrai**, chronométré et documenté avec de
 - **Pas de copie hors site :** la règle 3-2-1 n'est donc pas complètement respectée. Une piste serait une réplication ZFS par SSH vers un autre TrueNAS, ou une tâche **Cloud Sync** vers un stockage objet, avec chiffrement.
 - **Pool `Stockage` sans redondance :** un miroir de deux disques éviterait de devoir restaurer dès qu'un disque tombe en panne.
 - **Pas d'immuabilité hors TrueNAS :** un administrateur TrueNAS compromis pourrait supprimer les snapshots. Un compte dédié avec MFA et des sauvegardes immuables réduiraient ce risque.
+- **Historique court pour l'AD :** une seule version de la veille est gardée en plus de la sauvegarde du soir, faute de place (environ 10 Gio par version). Une corruption de l'AD découverte au bout de deux jours ne serait plus récupérable par la sauvegarde. Agrandir le disque `TRUENAS0003` permettrait de garder 7 jours.
+- **Droits forts de `svc-sauvegarde` :** le compte est membre des Opérateurs de sauvegarde du domaine, qui peuvent lire tous les fichiers d'un DC, s'y connecter et l'arrêter. Son mot de passe est long, connu de moi seul, et le compte ne sert jamais à ouvrir de session. Il est aussi enregistré sur les VM Linux, dans `/root/.smb-sauvegarde` (droits `600`).
+- **Mots de passe dans les archives Linux :** l'archive de SUPERVISION contient `/etc/grafana/ldap.toml`, avec le mot de passe du compte de service de Grafana. Elle n'est lisible que par `svc-sauvegarde` et les Admins du domaine.
 
 ## 9. Compétences mobilisées
 
