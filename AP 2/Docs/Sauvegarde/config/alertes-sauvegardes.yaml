@@ -1,0 +1,108 @@
+# /etc/grafana/provisioning/alerting/alertes-sauvegardes.yaml
+# Règles d'alerte Grafana pour les sauvegardes (AP 2 GSBLOLO, étape 6).
+# Remplacer PROM_UID par l'UID de la source de données Prometheus avant de redémarrer Grafana.
+#
+# Métriques utilisées :
+#   sauvegarde_derniere_reussite_timestamp_seconds  SUPERVISION, Client-Linux-Debian (node_exporter)
+#                                                   et AD-DC (windows_exporter)
+#   sauvegarde_dernier_resultat                     AD-DC (code HRESULT, 0 = réussie)
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: Sauvegardes
+    folder: Sauvegardes
+    interval: 1m
+    rules:
+      - uid: sauvegarde-en-retard
+        title: "Sauvegarde en retard"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: PROM_UID
+            model:
+              refId: A
+              expr: "time() - sauvegarde_derniere_reussite_timestamp_seconds"
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [100800]
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pas de sauvegarde réussie depuis plus de 28 h sur {{ $labels.machine }}"
+          description: "Dernière sauvegarde réussie il y a {{ humanizeDuration $values.A.Value }}. Les sauvegardes sont quotidiennes (2 h pour les VM Linux, 21 h pour AD-DC). Vérifier le service sauvegarde-config (journalctl -u sauvegarde-config.service) ou Get-WBSummary sur AD-DC, et que TrueNAS est joignable."
+        isPaused: false
+      - uid: sauvegarde-ad-echec
+        title: "Échec de la sauvegarde de AD-DC"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: PROM_UID
+            model:
+              refId: A
+              expr: "abs(sauvegarde_dernier_resultat)"
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: "La dernière sauvegarde de l'état du système a échoué sur {{ $labels.machine }}"
+          description: "Get-WBSummary renvoie un code d'erreur (LastBackupResultHR différent de 0). Voir Get-WBJob -Previous 1 et le journal Microsoft-Windows-Backup. La sauvegarde de la veille reste disponible dans le snapshot de Sauvegardes/AD."
+        isPaused: false
+      - uid: sauvegarde-metrique-absente
+        title: "Information de sauvegarde absente"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: PROM_UID
+            model:
+              refId: A
+              expr: "up{job=~\"node|windows\"} == 1 unless on(instance) sauvegarde_derniere_reussite_timestamp_seconds"
+              instant: true
+              range: false
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 20m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Aucune information de sauvegarde pour {{ $labels.machine }}"
+          description: "La machine répond à Prometheus, mais n'expose pas sauvegarde_derniere_reussite_timestamp_seconds : fichier sauvegarde.prom absent (script jamais lancé ou supprimé) ou collecteur textfile en panne."
+        isPaused: false
