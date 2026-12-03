@@ -2,8 +2,10 @@
 Description=Archive des fichiers de configuration vers TrueNAS
 Wants=network-online.target
 After=network-online.target
-RequiresMountsFor=/mnt/sauvegarde-linux
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/sauvegarde_config.sh
+# Si TrueNAS n'est pas encore joignable (démarrage du labo), nouvel essai 15 min plus tard.
+Restart=on-failure
+RestartSec=15min

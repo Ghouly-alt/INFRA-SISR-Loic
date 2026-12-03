@@ -3,12 +3,21 @@
 # et publie la date de la dernière réussite pour Prometheus.
 set -euo pipefail
 
+PARTAGE="/mnt/sauvegarde-linux"
 MACHINE=$(hostname -s)
 DATE=$(date +%Y-%m-%d_%H-%M)
-DEST="/mnt/sauvegarde-linux/$MACHINE"
+DEST="$PARTAGE/$MACHINE"
 LISTE="/etc/sauvegarde/liste.txt"
 CONSERVATION_JOURS=14
 METRIQUE="/var/lib/prometheus/node-exporter/sauvegarde.prom"
+
+# Le partage doit être monté en CIFS : sinon l'archive serait écrite sur le
+# disque local de la VM. ls déclenche le montage automatique (x-systemd.automount).
+ls "$PARTAGE" > /dev/null
+if ! findmnt -t cifs "$PARTAGE" > /dev/null; then
+    echo "Partage $PARTAGE non monté : TrueNAS injoignable ?" >&2
+    exit 1
+fi
 
 mkdir -p "$DEST"
 ARCHIVE="$DEST/config_$DATE.tar.gz"
