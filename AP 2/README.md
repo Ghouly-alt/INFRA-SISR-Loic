@@ -2,7 +2,7 @@
 
 > 🚧 **Cahier des charges.** Cette page décrit ce que je vais mettre en place. Les captures et les résultats des tests seront ajoutés au fur et à mesure.
 >
-> 📘 **Documentation détaillée : [Sauvegarde.md](Docs/Sauvegarde/Sauvegarde.md)** (étapes 1 à 3 terminées le 27/11/2026, étape 4 le 29/11/2026, étape 5 le 30/11/2026, vérifications et corrections le 03/12/2026, avec captures et dépannage). L'avancement est en [section 7](#7-avancement).
+> 📘 **Documentation détaillée : [Sauvegarde.md](Docs/Sauvegarde/Sauvegarde.md)** (étapes 1 à 3 terminées le 27/11/2026, étape 4 le 29/11/2026, étape 5 le 30/11/2026, vérifications, corrections et étape 6 le 03/12/2026, avec captures et dépannage). L'avancement est en [section 7](#7-avancement).
 
 ## 1. Contexte et besoin
 
@@ -189,24 +189,19 @@ Avec `set -e`, le script s'arrête à la première erreur : la date de réussite
 
 ### 4.6 Supervision des sauvegardes (lien avec l'AP 1)
 
-J'ajoute un fichier de règles dans Prometheus (`/etc/prometheus/regles_sauvegarde.yml`, déclaré dans `rule_files` de `prometheus.yml`) :
+Chaque machine publie la date de sa dernière sauvegarde réussie sous le même nom, `sauvegarde_derniere_reussite_timestamp_seconds` :
+- SUPERVISION et Client-Linux-Debian : écrite par `sauvegarde_config.sh` et lue par node_exporter ;
+- AD-DC : écrite toutes les 15 min par le script [`sauvegarde_ad_metrics.ps1`](Docs/Sauvegarde/scripts/sauvegarde_ad_metrics.ps1) à partir de `Get-WBSummary`, et lue par windows_exporter. Le script publie aussi le code de résultat de la dernière sauvegarde.
 
-```yaml
-groups:
-  - name: sauvegardes
-    rules:
-      - alert: SauvegardeEnRetard
-        expr: time() - sauvegarde_derniere_reussite_timestamp_seconds > 26 * 3600
-        for: 10m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Pas de sauvegarde réussie depuis plus de 26 h sur {{ $labels.instance }}"
-```
+Comme dans l'AP 1, les alertes sont des **règles Grafana** décrites dans un fichier de provisioning ([`alertes-sauvegardes.yaml`](Docs/Sauvegarde/config/alertes-sauvegardes.yaml)) :
 
-Je valide le fichier avec `promtool check rules`, puis je vérifie l'alerte dans la page **Alerts** de Prometheus. Un panneau Grafana affiche l'âge de la dernière sauvegarde de chaque machine.
+| Règle | Se déclenche si… |
+| --- | --- |
+| Sauvegarde en retard | Pas de sauvegarde réussie depuis plus de **28 h** (10 min de délai) |
+| Échec de la sauvegarde de AD-DC | Le code de la dernière sauvegarde n'est pas 0 |
+| Information de sauvegarde absente | La machine répond à Prometheus mais ne publie pas la métrique (20 min de délai) |
 
-Pour l'AD, je vérifie chaque semaine dans l'Observateur d'événements (**Applications et services > Microsoft > Windows > Backup**) que la sauvegarde s'est bien terminée.
+Le seuil est de 28 h et non 26 h : pour AD-DC, Windows retient l'heure de **début** de la sauvegarde (21 h), qui dure environ 2 h. Le tableau de bord [`dashboard-sauvegardes.json`](Docs/Sauvegarde/config/dashboard-sauvegardes.json) affiche l'âge, la date et l'état des sauvegardes de chaque machine (détails dans la [doc](Docs/Sauvegarde/Sauvegarde.md#8-étape-6--supervision-des-sauvegardes)).
 
 ### 4.7 (Facultatif) Sauvegarde des VM avec Proxmox
 
@@ -257,7 +252,8 @@ Chaque scénario est **joué pour de vrai**, chronométré et documenté avec de
 | Sauvegarde de l'état du système de AD-DC | Événement de réussite dans le journal Backup | ✅ `Completed`, `HResult 0` (28/11, 29/11, et 03/12 en rattrapage au démarrage) ; enregistrée par l'AD (`repadmin /showbackup`) |
 | Snapshot quotidien de `Sauvegardes/AD` | Un snapshot chaque nuit à 1 h, conservé 1 jour | ⏳ jamais lancée (labo éteint à 1 h du 01 au 03/12), snapshot manuel le 03/12 ; à vérifier le 04/12 |
 | Script `sauvegarde_config.sh` | Archive créée et lisible, métrique mise à jour | ✅ SUPERVISION (279 Ko) et Client-Linux-Debian (5,6 Ko), 30/11/2026 ; rattrapage au démarrage et nouvel essai automatique si TrueNAS est injoignable ✅ 03/12/2026 ; lancement de 2 h à vérifier le 04/12 |
-| Arrêt du montage SMB, puis lancement du script | Le script échoue, l'alerte **SauvegardeEnRetard** passe en *firing* après 26 h (ou avec un seuil réduit pour le test) | ⏳ |
+| Sauvegarde manquée | L'alerte **Sauvegarde en retard** passe en *firing* | ✅ faux âge de 30 h sur Client-Linux-Debian : *Pending*, puis *Firing* après 10 min, retour en *Normal* après une vraie sauvegarde (03/12/2026) |
+| Échec d'une sauvegarde Linux quand TrueNAS est injoignable | Le script échoue sans écrire sur le disque local, nouvel essai automatique | ✅ panne simulée sur SUPERVISION, reprise 15 min plus tard (03/12/2026) |
 | Scénarios S1 à S7 | Service rétabli dans le RTO visé | ⏳ |
 
 ## 7. Avancement
@@ -269,7 +265,7 @@ Chaque scénario est **joué pour de vrai**, chronométré et documenté avec de
 | 3 | Réplication vers `Sauvegardes/Services` ([doc](Docs/Sauvegarde/Sauvegarde.md#4-étape-3--réplication-vers-le-pool-sauvegardes)) | ✅ 27/11/2026 |
 | 4 | Corbeille AD et sauvegarde de l'état du système de AD-DC ([doc](Docs/Sauvegarde/Sauvegarde.md#5-étape-4--corbeille-ad-et-sauvegarde-de-létat-du-système)) | ✅ 29/11/2026 |
 | 5 | Sauvegarde des configurations Linux ([doc](Docs/Sauvegarde/Sauvegarde.md#6-étape-5--sauvegarde-des-configurations-linux)) | ✅ 30/11/2026 |
-| 6 | Alertes Prometheus et panneau Grafana | ⏳ |
+| 6 | Alertes Grafana et tableau de bord des sauvegardes ([doc](Docs/Sauvegarde/Sauvegarde.md#8-étape-6--supervision-des-sauvegardes)) | ✅ 03/12/2026 |
 | 7 | (Facultatif) Sauvegardes vzdump | ⏳ |
 | 8 | Scénarios S1 à S7 joués et chronométrés | ⏳ |
 
@@ -282,6 +278,7 @@ Chaque scénario est **joué pour de vrai**, chronométré et documenté avec de
 - **Historique court pour l'AD :** une seule version de la veille est gardée en plus de la sauvegarde du soir, faute de place (environ 10 Gio par version). Une corruption de l'AD découverte au bout de deux jours ne serait plus récupérable par la sauvegarde. Agrandir le disque `TRUENAS0003` permettrait de garder 7 jours.
 - **Droits forts de `svc-sauvegarde` :** le compte est membre des Opérateurs de sauvegarde du domaine, qui peuvent lire tous les fichiers d'un DC, s'y connecter et l'arrêter. Son mot de passe est long, connu de moi seul, et le compte ne sert jamais à ouvrir de session. Il est aussi enregistré sur les VM Linux, dans `/root/.smb-sauvegarde` (droits `600`).
 - **Tâches de TrueNAS non rattrapées :** si TrueNAS est éteint à l'heure d'un snapshot ou de la réplication, la tâche est perdue (01 et 02/12/2026). Au redémarrage du labo, l'ordre de démarrage compte aussi : DC-SECONDAIRE, AD-DC, TrueNAS, puis les VM Linux (voir la [doc](Docs/Sauvegarde/Sauvegarde.md#75-bilan--démarrage-du-labo)).
+- **TrueNAS n'est pas supervisé :** l'échec d'un snapshot ou de la réplication, ou l'arrêt du service SMB ([§ 2.1 de la doc](Docs/Sauvegarde/Sauvegarde.md#21-truenas-nest-plus-relié-à-lactive-directory)), ne déclenche aucune alerte. Une piste : l'exporter Graphite intégré à TrueNAS, ou un script qui interroge son API.
 - **Mots de passe dans les archives Linux :** l'archive de SUPERVISION contient `/etc/grafana/ldap.toml`, avec le mot de passe du compte de service de Grafana. Elle n'est lisible que par `svc-sauvegarde` et les Admins du domaine.
 
 ## 9. Compétences mobilisées

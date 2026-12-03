@@ -4,8 +4,8 @@ Je présente ici la mise en place de la sauvegarde de mon infrastructure, avec m
 
 > **Prérequis :** TrueNAS (VM 803, 10.2.121.14) est installé, relié à l'annuaire et partage déjà les dossiers des services (voir la documentation [TrueNAS](../../../Structure%20du%20r%C3%A9seau/Docs/TrueNAS/TrueNAS.md)).
 >
-> **Date de réalisation :** 27/11/2026 (étapes 1 à 3), 29/11/2026 (étape 4), 30/11/2026 (étape 5), 03/12/2026 (vérifications et corrections)
-> **État :** étapes 1 à 5 terminées et testées.
+> **Date de réalisation :** 27/11/2026 (étapes 1 à 3), 29/11/2026 (étape 4), 30/11/2026 (étape 5), 03/12/2026 (vérifications, corrections et étape 6)
+> **État :** étapes 1 à 6 terminées et testées.
 
 ---
 
@@ -18,6 +18,7 @@ Je présente ici la mise en place de la sauvegarde de mon infrastructure, avec m
 5. [Étape 4 : corbeille AD et sauvegarde de l'état du système](#5-étape-4--corbeille-ad-et-sauvegarde-de-létat-du-système)
 6. [Étape 5 : sauvegarde des configurations Linux](#6-étape-5--sauvegarde-des-configurations-linux)
 7. [Vérifications du 03/12/2026](#7-vérifications-du-03122026)
+8. [Étape 6 : supervision des sauvegardes](#8-étape-6--supervision-des-sauvegardes)
 
 ---
 
@@ -562,7 +563,7 @@ Le script [`sauvegarde_config.sh`](scripts/sauvegarde_config.sh) :
 4. supprime les archives de plus de 14 jours ;
 5. écrit la date de la réussite dans `/var/lib/prometheus/node-exporter/sauvegarde.prom`, lu par le collecteur textfile de node_exporter (même mécanisme que `clamav_metrics.sh` dans l'AP 1).
 
-Avec `set -euo pipefail`, le script s'arrête à la première erreur : la date de réussite n'est alors pas mise à jour, et l'alerte de l'étape 6 se déclenchera.
+Avec `set -euo pipefail`, le script s'arrête à la première erreur : la date de réussite n'est alors pas mise à jour, et l'alerte « Sauvegarde en retard » de l'étape 6 (§ 8) se déclenche.
 
 **Un code de `tar` toléré :** `tar` renvoie le code **1** quand un fichier change pendant sa lecture. C'est possible pour `grafana.db` si Grafana écrit dedans au même moment. Sans tolérance, le script échouerait pour rien. Le code **2** (fichier absent, partage inaccessible) fait toujours échouer le script :
 
@@ -872,7 +873,7 @@ Pour éviter ces problèmes, je démarre le labo dans cet ordre :
 4. SUPERVISION et Client-Linux-Debian ;
 5. sur AD-DC, je vérifie `repadmin /showrepl`.
 
-En entreprise, les serveurs tournent en continu et la question ne se pose qu'après une coupure. L'alerte `SauvegardeEnRetard` de l'étape 6 signalera une sauvegarde Linux manquée.
+En entreprise, les serveurs tournent en continu et la question ne se pose qu'après une coupure. L'alerte « Sauvegarde en retard » de l'étape 6 (§ 8) signale désormais une sauvegarde manquée.
 
 ### 7.6 Résultats
 
@@ -887,3 +888,128 @@ En entreprise, les serveurs tournent en continu et la question ne se pose qu'apr
 | Snapshot de 1 h de `Sauvegardes/AD` | Un snapshot `auto-...` chaque nuit | ⏳ jamais lancé (labo éteint) ; snapshot manuel pris le 03/12 à 11:45 ; à vérifier le 04/12 |
 | Rattrapage de la sauvegarde Linux au démarrage | Nouvelle archive | ✅ Debian ; ❌ SUPERVISION avant correction |
 | Reprise automatique si TrueNAS est injoignable | Nouvel essai et réussite 15 min plus tard | ✅ SUPERVISION, 11:56 → 12:11 |
+
+---
+
+## 8. Étape 6 : supervision des sauvegardes
+
+Une sauvegarde qui échoue sans que personne ne le voie ne protège rien. Les vérifications du 03/12 l'ont montré : sans le relevé manuel, l'échec de SUPERVISION au démarrage serait passé inaperçu. Cette étape relie les sauvegardes à la supervision de l'[AP 1](../../../AP%201/Supervision/Supervision.md) (Prometheus et Grafana sur SUPERVISION).
+
+### 8.1 Une seule métrique pour les trois machines
+
+Chaque machine publie la date de sa dernière sauvegarde réussie sous le **même nom** : `sauvegarde_derniere_reussite_timestamp_seconds`. Une seule règle d'alerte couvre ainsi les trois machines, et Prometheus ajoute le label `machine` (`supervision`, `clamav`, `ad-dc`) défini dans l'AP 1.
+
+| Machine | Source | Fichier lu par l'exporter |
+| --- | --- | --- |
+| SUPERVISION, Client-Linux-Debian | `sauvegarde_config.sh` (étape 5), à la fin de chaque sauvegarde réussie | `/var/lib/prometheus/node-exporter/sauvegarde.prom` (node_exporter, port 9100) |
+| AD-DC | [`sauvegarde_ad_metrics.ps1`](scripts/sauvegarde_ad_metrics.ps1), qui lit `Get-WBSummary` toutes les 15 min | `C:\Program Files\windows_exporter\textfile_inputs\sauvegarde.prom` (windows_exporter, port 9182) |
+
+Le script d'AD-DC publie aussi le code de résultat de la dernière sauvegarde (`sauvegarde_dernier_resultat`, 0 = réussie) et `sauvegarde_en_cours`. Il suit les mêmes règles que `ad_users_metrics.ps1` de l'AP 1 : fins de ligne LF, UTF-8 sans BOM, écriture dans un `.tmp` puis renommage, script enregistré en UTF-8 avec BOM dans `C:\Scripts`, dossier réservé aux Administrateurs et à SYSTEM.
+
+**Installation sur AD-DC :**
+
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Ghouly-alt/INFRA-SISR-Loic/main/AP%202/Docs/Sauvegarde/scripts/sauvegarde_ad_metrics.ps1' -OutFile C:\Scripts\sauvegarde_ad_metrics.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\sauvegarde_ad_metrics.ps1
+Get-Content 'C:\Program Files\windows_exporter\textfile_inputs\sauvegarde.prom'
+
+$action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\Scripts\sauvegarde_ad_metrics.ps1"'
+$trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "Prometheus - sauvegarde AD" -Action $action -Trigger $trigger -Settings $settings -User "NT AUTHORITY\SYSTEM" -RunLevel Highest
+```
+
+![Script AD-DC et tâche planifiée](images/69-ad-script-tache-sauvegarde.png)
+
+`1796285586` correspond au 03/12/2026 à 09:13:06, l'heure de début de la sauvegarde de rattrapage. Les accents illisibles (`DÃ©but`) ne viennent que de l'affichage : Windows PowerShell 5.1 lit un fichier UTF-8 sans BOM comme s'il était dans l'ancien encodage de Windows. Le fichier est correct, comme le montre `curl` depuis SUPERVISION.
+
+### 8.2 Les alertes
+
+Comme les 10 alertes de l'AP 1, les règles sont des **alertes Grafana**, décrites dans un fichier de *provisioning* : [`config/alertes-sauvegardes.yaml`](config/alertes-sauvegardes.yaml), dossier Grafana **Sauvegardes**. Le cahier des charges prévoyait une règle dans Prometheus. J'ai préféré garder toutes les alertes au même endroit.
+
+| Règle | Requête | Se déclenche si… | Délai | Gravité |
+| --- | --- | --- | --- | --- |
+| Sauvegarde en retard | `time() - sauvegarde_derniere_reussite_timestamp_seconds` | Pas de sauvegarde réussie depuis plus de **28 h** | 10 min | warning |
+| Échec de la sauvegarde de AD-DC | `abs(sauvegarde_dernier_resultat)` | Le code de la dernière sauvegarde n'est pas 0 | immédiat | warning |
+| Information de sauvegarde absente | `up{job=~"node\|windows"} == 1 unless on(instance) sauvegarde_derniere_reussite_timestamp_seconds` | La machine répond à Prometheus mais ne publie pas la métrique (script jamais lancé, fichier supprimé) | 20 min | warning |
+
+**Pourquoi 28 h et pas 26 h comme prévu.** Pour AD-DC, Windows retient l'heure de **début** de la sauvegarde (21 h), qui dure environ 2 h. Le lendemain, juste avant que la nouvelle sauvegarde réussisse, l'âge affiché atteint déjà 26 h 30. Un seuil à 26 h déclencherait une fausse alerte chaque soir. Avec 28 h, une sauvegarde quotidienne manquée est signalée au plus tard le lendemain matin.
+
+**Pourquoi la troisième règle.** Si le fichier `.prom` disparaît, la métrique disparaît aussi : la règle de retard ne voit plus rien et resterait en **Normal**. La troisième règle compare la liste des machines qui répondent (`up == 1`) à celles qui publient la métrique.
+
+> Si DC-SECONDAIRE est un jour ajouté au job `windows`, cette règle se déclenchera pour lui, puisqu'il n'est pas sauvegardé. Il faudra alors l'exclure de la requête.
+
+**Installation sur SUPERVISION** (même méthode que pour les alertes AD de l'AP 1) :
+
+```bash
+curl -s http://10.2.121.2:9182/metrics | grep ^sauvegarde
+curl -s 'http://localhost:9090/api/v1/query?query=sauvegarde_derniere_reussite_timestamp_seconds' | grep -o '"machine":"[^"]*"'
+
+cd /etc/grafana/provisioning/alerting
+curl -fsSL -o alertes-sauvegardes.yaml 'https://raw.githubusercontent.com/Ghouly-alt/INFRA-SISR-Loic/main/AP%202/Docs/Sauvegarde/config/alertes-sauvegardes.yaml'
+UID_PROM=$(curl -s -u admin http://localhost:3000/api/datasources/name/prometheus | grep -o '"uid":"[^"]*"' | cut -d'"' -f4); echo "$UID_PROM"
+sed -i "s/PROM_UID/$UID_PROM/g" alertes-sauvegardes.yaml && grep -c "$UID_PROM" alertes-sauvegardes.yaml
+chown root:grafana alertes-sauvegardes.yaml && chmod 640 alertes-sauvegardes.yaml && systemctl restart grafana-server
+```
+
+`grep -c` affiche **4** : les 3 règles, plus le commentaire d'en-tête du fichier qui contient aussi le mot remplacé.
+
+![Les 3 machines dans Prometheus, installation des alertes](images/70-supervision-metriques-alertes.png)
+
+![Les 3 règles en Normal](images/71-alertes-sauvegardes-normal.png)
+
+### 8.3 Le tableau de bord
+
+[`config/dashboard-sauvegardes.json`](config/dashboard-sauvegardes.json) s'importe comme ceux de l'AP 1 (**Dashboards → New → Import**, source **prometheus**). Il affiche :
+- l'**âge** de la dernière sauvegarde réussie de chaque machine : vert, orange au-delà de 26 h, rouge au-delà de 28 h ;
+- la **date** de la dernière sauvegarde réussie ;
+- pour AD-DC, le **résultat** de la dernière sauvegarde et si une sauvegarde est **en cours**. Pendant une sauvegarde, la seule copie restaurable est celle du snapshot de `Sauvegardes/AD` (§ 7.3) ;
+- une **courbe sur 7 jours** : l'âge monte d'une heure par heure et retombe à chaque sauvegarde, avec le seuil de 28 h en rouge.
+
+![Tableau de bord Sauvegardes](images/72-dashboard-sauvegardes.png)
+
+### 8.4 Tests des alertes
+
+Pour ne pas attendre 28 h, je fausse la date de la dernière sauvegarde sur Client-Linux-Debian (`machine="clamav"`). Le fichier est réécrit par la prochaine sauvegarde réussie.
+
+**Test 1 : sauvegarde en retard.** Je fais croire que la dernière sauvegarde date de 30 h :
+
+```bash
+echo "sauvegarde_derniere_reussite_timestamp_seconds $(( $(date +%s) - 30*3600 ))" > /var/lib/prometheus/node-exporter/sauvegarde.prom
+```
+
+La case `clamav` passe au rouge (« 1 day ») et la règle passe en **Pending** : Grafana a vu le problème et attend le délai de 10 minutes.
+
+![Test du retard : Pending](images/73-test-retard-pending.png) ![Test du retard : case rouge](images/74-test-retard-dashboard-rouge.png)
+
+Je relance ensuite une vraie sauvegarde (`systemctl start sauvegarde-config.service`) : la case revient au vert (27 secondes) et la règle en **Normal**.
+
+![Après la sauvegarde : case verte](images/75-test-retard-dashboard-retour.png) ![Après la sauvegarde : Normal](images/76-test-retard-normal.png)
+
+Lors de ce premier essai, j'ai relancé la sauvegarde avant la fin du délai : l'alerte n'a pas eu le temps de passer en **Firing**. J'ai refait le test le 03/12 à 18:48 en attendant plus de 10 minutes. La règle passe alors en **Firing** (icône rouge), puis revient en **Normal** après la relance de la sauvegarde :
+
+![Faux âge de 30 h, à 18:48](images/81-test-firing-commande.png)
+
+![Firing](images/82-test-firing.png) ![Retour en Normal](images/83-test-firing-retour-normal.png)
+
+**Test 2 : information absente.** Je retire le fichier de la métrique :
+
+```bash
+mv /var/lib/prometheus/node-exporter/sauvegarde.prom /root/sauvegarde.prom.test
+```
+
+La case `clamav` disparaît du tableau de bord, et « Information de sauvegarde absente » passe en **Pending** pour cette machine. La sauvegarde relancée recrée le fichier : la case revient et la règle repasse en **Normal**.
+
+![Test de l'information absente : case disparue](images/77-test-absente-dashboard.png) ![Test de l'information absente : Pending](images/78-test-absente-pending.png)
+
+![Après la sauvegarde : case revenue](images/79-test-absente-dashboard-retour.png) ![Après la sauvegarde : Normal](images/80-test-absente-normal.png)
+
+| Test | Résultat attendu | Résultat obtenu |
+| --- | --- | --- |
+| Métrique publiée par les 3 machines | `supervision`, `clamav`, `ad-dc` dans Prometheus | ✅ |
+| Alertes installées | 3 règles **Normal** dans le dossier Sauvegardes | ✅ |
+| Tableau de bord | Âge, date et état de chaque sauvegarde | ✅ |
+| Faux âge de 30 h | Case rouge, **Pending** puis **Firing** après 10 min | ✅ |
+| Retour d'une vraie sauvegarde | Case verte, règle **Normal** | ✅ |
+| Fichier `.prom` retiré | Case disparue, « Information absente » en **Pending** | ✅ (sauvegarde relancée avant les 20 min du délai) |
+| Échec de la sauvegarde de AD-DC | Règle en **Firing** si le code est différent de 0 | ⏳ non testé : il faudrait suspendre la tâche planifiée et modifier le fichier à la main |
